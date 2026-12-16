@@ -1,0 +1,220 @@
+# YAML — .github/workflows/build-ipa.yml — GitHub Actions/macOS
+name: Gerar IPA
+
+on:
+  workflow_dispatch:
+  push:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: avatar-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Baixar repositorio
+        uses: actions/checkout@v7.0.1
+
+      - name: Localizar projeto ou extrair ZIP
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path, PurePosixPath
+          import stat
+          import tempfile
+          import zipfile
+
+
+          def find_roots(base):
+              return sorted({
+                  p.parent.parent
+                  for p in base.rglob(
+                      "ThreeOneOSFive.xcodeproj/project.pbxproj"
+                  )
+                  if not any(
+                      part in {".git", "build", "__MACOSX"}
+                      for part in p.relative_to(base).parts
+                  )
+              })
+
+
+          def resolve_project(workspace, temp_root):
+              roots = find_roots(workspace)
+
+              if not roots:
+                  archives = []
+
+                  for path in sorted(workspace.iterdir()):
+                      if path.suffix.lower() != ".zip":
+                          continue
+
+                      if not path.is_file():
+                          continue
+
+                      if not zipfile.is_zipfile(path):
+                          continue
+
+                      with zipfile.ZipFile(path) as archive:
+                          if any(
+                              name.endswith(
+                                  "ThreeOneOSFive.xcodeproj/project.pbxproj"
+                              )
+                              for name in archive.namelist()
+                          ):
+                              archives.append(path)
+
+                  if len(archives) != 1:
+                      raise ValueError(
+                          "Envie um único ZIP do projeto completo "
+                          "ou extraia o projeto no repositório. "
+                          f"ZIPs com projeto Xcode encontrados: {len(archives)}. "
+                          "Um ZIP de prévia ou somente de patches "
+                          "não contém o projeto."
+                      )
+
+                  destination = Path(
+                      tempfile.mkdtemp(
+                          prefix="avatar-source-",
+                          dir=temp_root
+                      )
+                  ).resolve()
+
+                  with zipfile.ZipFile(archives[0]) as archive:
+                      total_size = sum(
+                          item.file_size
+                          for item in archive.infolist()
+                      )
+
+                      if total_size > 256 * 1024 * 1024:
+                          raise ValueError(
+                              "O ZIP excede o limite de "
+                              "256 MiB descompactados."
+                          )
+
+                      for item in archive.infolist():
+                          name = PurePosixPath(item.filename)
+
+                          if (
+                              name.is_absolute()
+                              or ".." in name.parts
+                              or "\\" in item.filename
+                          ):
+                              raise ValueError(
+                                  "O ZIP contém um caminho inválido."
+                              )
+
+                          if stat.S_ISLNK(item.external_attr >> 16):
+                              raise ValueError(
+                                  "O ZIP contém um link simbólico."
+                              )
+
+                          target = (
+                              destination / item.filename
+                          ).resolve()
+
+                          if not target.is_relative_to(destination):
+                              raise ValueError(
+                                  "O ZIP contém um caminho fora "
+                                  "da pasta do projeto."
+                              )
+
+                      archive.extractall(destination)
+
+                  roots = find_roots(destination)
+                  print(f"ZIP extraído: {archives[0].name}")
+
+              if len(roots) != 1:
+                  raise ValueError(
+                      "É necessário um único projeto Xcode; "
+                      f"encontrados: {len(roots)}."
+                  )
+
+              project = roots[0].resolve()
+
+              required = (
+                  "scripts/build-ipa.sh",
+                  "scripts/CheckCatalog.swift",
+                  "ThreeOneOSFive/ProfileCatalog.swift",
+                  "ThreeOneOSFive/Resources/BundledPatches/catalog.json",
+                  "ThreeOneOSFive.xcodeproj/xcshareddata/xcschemes/3105.xcscheme",
+              )
+
+              for name in required:
+                  if not (project / name).is_file():
+                      raise ValueError(
+                          f"Projeto incompleto: falta {name}."
+                      )
+
+              if "\n" in str(project) or "\r" in str(project):
+                  raise ValueError(
+                      "O caminho do projeto contém uma quebra de linha."
+                  )
+
+              return project
+
+
+          try:
+              root = resolve_project(
+                  Path(os.environ["GITHUB_WORKSPACE"]),
+                  Path(os.environ["RUNNER_TEMP"])
+              )
+
+              with open(
+                  os.environ["GITHUB_ENV"],
+                  "a",
+                  encoding="utf-8"
+              ) as stream:
+                  stream.write(f"PROJECT_ROOT={root}\n")
+
+              print(f"Projeto localizado: {root}")
+
+          except (ValueError, OSError, zipfile.BadZipFile) as error:
+              raise SystemExit(
+                  f"Falha ao preparar o projeto: {error}"
+              )
+          PY
+
+      - name: Preparar Xcode
+        run: |
+          set -euo pipefail
+
+          if [ -d /Applications/Xcode_16.4.app/Contents/Developer ]; then
+            sudo xcode-select -s \
+              /Applications/Xcode_16.4.app/Contents/Developer
+          fi
+
+          xcodebuild -version
+
+      - name: Compilar e verificar IPA
+        run: bash "$PROJECT_ROOT/scripts/build-ipa.sh"
+
+      - name: Disponibilizar IPA
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: Avatar-HS-sem-assinatura
+          path: |
+            ${{ env.PROJECT_ROOT }}/build/export/Avatar-HS.ipa
+            ${{ env.PROJECT_ROOT }}/build/export/BUILD-INFO.txt
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Disponibilizar logs
+        if: always() && env.PROJECT_ROOT != ''
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: Avatar-build-log
+          path: |
+            ${{ env.PROJECT_ROOT }}/build/build.log
+            ${{ env.PROJECT_ROOT }}/build/xcodebuild.log
+          if-no-files-found: ignore
+          retention-days: 7
